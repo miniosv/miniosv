@@ -129,7 +129,7 @@ void detach(range r)
     if (res.count) {
         stale.all = true;
     }
-    stale.epoch = flush_epoch();
+    pte_barrier();
     stale.invalidate();
     res.settle();
 }
@@ -141,7 +141,7 @@ void detach_deferred(range r, pending_invalidation &stale)
     clear_range(page_align(r), res, false, [&](uintptr_t a, frames::phys_addr, size_t) {
         stale.add(a);
     });
-    stale.epoch = flush_epoch();
+    pte_barrier();
 }
 
 void protect(range r, unsigned perm)
@@ -169,7 +169,6 @@ void protect(range r, unsigned perm)
     if (res.split) {
         stale.all = true;
     }
-    stale.epoch = flush_epoch();
     stale.invalidate();
 }
 
@@ -220,9 +219,6 @@ static void clear_leaves(range r, pte (*without)(pte), pending_invalidation *sta
         return true;
     });
     pte_barrier();
-    if (stale) {
-        stale->epoch = flush_epoch();
-    }
 }
 
 void clear_accessed(range r)
@@ -304,7 +300,7 @@ void depopulate(range r)
     unsigned held = 0;
 
     auto give_back = [&] {
-        stale.epoch = flush_epoch();
+        pte_barrier();
         stale.invalidate();
         for (unsigned i = 0; i < held; ++i) {
             frames::free(frame[i].addr, frame[i].size);

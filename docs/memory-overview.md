@@ -46,7 +46,7 @@ The linear map is internal to the memory subsystem (`core/mem/linear.hh`).
 Drivers reach physical memory through `mem::map_phys()`; everything else uses
 the heap.
 
-## Units
+## Definitions
 
 | Term | Meaning |
 |---|---|
@@ -56,7 +56,7 @@ the heap.
 | block | 2 MiB of contiguous frames, the largest unit `frames` allocates as one |
 | leaf | a page-table entry that maps memory (4 KiB or 2 MiB) rather than a table |
 | `perm` | `perm_read`, `perm_write`, `perm_exec`; the hardware bits |
-| `mattr` | `normal` or `dev` memory; only aarch64 distinguishes them |
+| reservation/release | allocation/freeing of virtual memory |
 
 ## Boot order
 

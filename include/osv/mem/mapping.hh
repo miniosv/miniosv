@@ -89,21 +89,14 @@ bool attach_missing(range r, frames::phys_addr phys, unsigned perm, size_t slop 
                     mattr ma = mattr::normal);
 
 /*
- * Virtual address that have been cleared but that may be stale in a TLB.
- * invalidate() flushes the TLB.
- *
- * The list has flush_batch entries at max.
- * "epoch" is flush_epoch() as of the moment the last of these entries was
- * cleared; invalidate() returns directly if a global flush has begun and
- * finished since. Leaving it alone means flushing.
+ * Virtual addresses that have been cleared but that may be stale in a TLB.
+ * invalidate() flushes them. The list has flush_batch entries at max; past
+ * that it says "all" and invalidate() flushes everything.
  */
-constexpr uint64_t never_flushed = ~uint64_t(0);
-
 struct pending_invalidation {
     uintptr_t va[flush_batch];
     unsigned count = 0;
     bool all = false;
-    uint64_t epoch = never_flushed;
 
     void add(uintptr_t addr);
     void invalidate();
@@ -113,7 +106,7 @@ struct pending_invalidation {
 void detach(range r); // Flushes the TLB for the range.
 
 // Defers the flush to the caller, recording in "stale" the addresses that need
-// it and the epoch they were cleared at.
+// it.
 // Stale entries are added to, so the caller can accumulate multiple detach_deferred() calls before flushing.
 void detach_deferred(range r, pending_invalidation &stale);
 
@@ -133,9 +126,6 @@ void split(range r);
 void flush_local(range r);
 void flush_range(range r);
 void flush_all();
-
-// Counts completed global invalidations. The currency of detach_deferred().
-uint64_t flush_epoch();
 
 // Make entries the caller wrote itself visible to the page-table walker.
 inline void barrier() { pte_barrier(); }

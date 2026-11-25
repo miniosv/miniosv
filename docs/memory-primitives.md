@@ -2,7 +2,8 @@
 
 What each function of `vspace`, `frames` and `mapping` does. This document aims to be descriptive enough to enable using these primitives without reading their implementations.
 
-**Note**: We purposefully stray from POSIX naming for these layers to make a distinction between the different types of memory. Virtual memory is reserved/released and physical memory is allocated/freed.
+> [!IMPORTANT]
+> We purposefully stray from POSIX naming for these layers to make a distinction between the different types of memory. Virtual memory is reserved/released and physical memory is allocated/freed.
 
 ---
 
@@ -17,10 +18,10 @@ struct region     { range span; unsigned perm; const region_ops *ops; };
 enum class resa_result { success, no_space, already_reserved };
 ```
 
-A `region` is caller-owned storage. The layer populates `span` and nothing else:
+A `region` is caller-owned struct. The layer populates `span` and nothing else:
 `perm` is kept for the caller's reference and not enforced, and `ops->fault`
 is what `mem::vm_fault()` calls when an address inside `span` faults. The
-`region` must outlive its reservation.
+`region` must outlive its reservation (stored in `span`).
 
 The index tracking the regions behind the layer is abstracted behind a generic interface (`core/mem/vspace/index.hh`).
 The current implementation includes a maple tree inspired by what Linux uses.
@@ -145,8 +146,7 @@ The flushes the functions above issue, for a caller that wrote entries itself.
 |---|---|
 | `void flush_local(range r)` | Flushes `r` on this cpu. |
 | `void flush_range(range r)` | Flushes `r` on every cpu. |
-| `void flush_all()` | Flushes everything on every cpu and advances the epoch. |
-| `uint64_t flush_epoch()` | Completed global flushes so far. |
+| `void flush_all()` | Flushes everything on every cpu. |
 | `void barrier()` | Makes entries the caller wrote visible to the page-table walker. Needed after writing through a `pte_ref`. |
 
 ### Deferred invalidation
@@ -159,7 +159,6 @@ struct pending_invalidation {
     uintptr_t va[flush_batch]; 
     unsigned count;
     bool all; // list is full
-    uint64_t epoch; // when the TLB entries became stale
     void add(uintptr_t addr);
     void invalidate();
 };
@@ -167,10 +166,8 @@ struct pending_invalidation {
 
 `add()` records an address, or sets `all` if past `flush_batch`.
 
-`invalidate()` ensures that the virtual memory do not have stale TLB entries in any core.
-This can happen in two cases:
-1. `invalidate()` actually flushes them on every cpu using an IPI (expensive).
-2. a global flush of the TLBs on all cores happened after `epoch`, in which case the entries are already gone and it does nothing. *Note*: the current epoch (available via `flush_epoch()`) must be strictly superior to `epoch`+1 to avoid TLB invalidation.
+`invalidate()` flushes the recorded addresses on every cpu with an IPI, or
+everything if `all` is set, and empties the list.
 
 
 ### Accessed and dirty bits

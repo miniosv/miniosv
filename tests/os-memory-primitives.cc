@@ -1489,7 +1489,6 @@ void mapping_detach_deferred()
         scratch s(4 * page);
         auto f = fr::alloc(4 * page);
         CHECK(map::attach(s.range(0, 4 * page), f, mem::perm_rw));
-        auto before = map::flush_epoch();
 
         map::pending_invalidation stale;
         map::detach_deferred(s.range(0, 2 * page), stale);
@@ -1497,10 +1496,8 @@ void mapping_detach_deferred()
         CHECK(stale.va[0] == s.start());
         CHECK(stale.va[1] == s.start() + page);
         CHECK(!stale.all);
-        CHECK(stale.epoch == before);
         CHECK(!map::find(s.start()));
         CHECK(bool(map::find(s.start() + 2 * page)));
-        CHECK(map::flush_epoch() == before);
 
         // A second call adds to the same list.
         map::detach_deferred(s.range(2 * page, 2 * page), stale);
@@ -1539,24 +1536,6 @@ void mapping_detach_deferred()
         map::detach(s.range(0, page));
         fr::free(f);
         fr::free(g);
-    }
-
-    test("two global flushes since the detach settle the list without another");
-    {
-        scratch s(page);
-        auto f = fr::alloc();
-        CHECK(map::attach(s.range(0, page), f, mem::perm_rw));
-        map::pending_invalidation stale;
-        map::detach_deferred(s.range(0, page), stale);
-        map::flush_all();
-        map::flush_all();
-        auto quiet = map::flush_epoch();
-        stale.invalidate();
-        CHECK(map::flush_epoch() == quiet);
-        CHECK(stale.count == 0);
-        CHECK(!stale.all);
-        CHECK(stale.epoch == map::never_flushed);
-        fr::free(f);
     }
 }
 
@@ -1755,7 +1734,7 @@ void mapping_flush()
         fr::free(g);
     }
 
-    test("flush_range: every cpu does, and the epoch does not move");
+    test("flush_range: every cpu does");
     {
         scratch s(page);
         auto f = marked('f');
@@ -1767,9 +1746,7 @@ void mapping_flush()
         parallel(threads, [&](unsigned) { saw_f += peek(s.start()) == 'f'; });
         CHECK(saw_f.load() == threads);
         swap_by_hand(e, g);
-        auto before = map::flush_epoch();
         map::flush_range(s.range(0, page));
-        CHECK(map::flush_epoch() == before);
         std::atomic<unsigned> saw_g{0};
         parallel(threads, [&](unsigned) { saw_g += peek(s.start()) == 'g'; });
         CHECK(saw_g.load() == threads);
@@ -1778,7 +1755,7 @@ void mapping_flush()
         fr::free(g);
     }
 
-    test("flush_all: every cpu does, and the epoch advances");
+    test("flush_all: every cpu does");
     {
         scratch s(page);
         auto f = marked('f');
@@ -1788,9 +1765,7 @@ void mapping_flush()
         unsigned threads = std::min(n_cpus(), 8u);
         parallel(threads, [&](unsigned) { peek(s.start()); });
         swap_by_hand(e, g);
-        auto before = map::flush_epoch();
         map::flush_all();
-        CHECK(map::flush_epoch() > before);
         std::atomic<unsigned> saw_g{0};
         parallel(threads, [&](unsigned) { saw_g += peek(s.start()) == 'g'; });
         CHECK(saw_g.load() == threads);
@@ -1827,23 +1802,9 @@ void mapping_flush()
     }
 }
 
-void mapping_flush_epoch()
+void mapping_barrier()
 {
-    function("mapping::flush_epoch, mapping::barrier");
-
-    test("the epoch counts global flushes and nothing else");
-    {
-        auto e0 = map::flush_epoch();
-        scratch s(4 * page);
-        CHECK(map::populate(s.range(0, 4 * page), mem::perm_rw));
-        map::protect(s.range(0, 4 * page), mem::perm_read);
-        map::flush_local(s.range(0, 4 * page));
-        map::flush_range(s.range(0, 4 * page));
-        map::depopulate(s.range(0, 4 * page));
-        CHECK(map::flush_epoch() == e0);
-        map::flush_all();
-        CHECK(map::flush_epoch() > e0);
-    }
+    function("mapping::barrier");
 
     test("barrier makes an entry written by hand usable");
     {
@@ -1928,7 +1889,6 @@ void mapping_bits()
         if (map::tracks_writes) {
             CHECK(stale.count == 1);
             CHECK(stale.va[0] == s.start());
-            CHECK(stale.epoch != map::never_flushed);
             CHECK(!map::dirty(v));
         }
         stale.invalidate();
@@ -1946,7 +1906,6 @@ void mapping_pending_invalidation()
         map::pending_invalidation stale;
         CHECK(stale.count == 0);
         CHECK(!stale.all);
-        CHECK(stale.epoch == map::never_flushed);
         for (size_t i = 0; i < map::flush_batch; i++) {
             stale.add(0x1000 * (i + 1));
         }
@@ -1956,7 +1915,6 @@ void mapping_pending_invalidation()
         stale.add(0x1000 * (map::flush_batch + 1));
         CHECK(stale.count == map::flush_batch);
         CHECK(stale.all);
-        stale.epoch = map::flush_epoch();
         stale.invalidate();
     }
 
@@ -1964,11 +1922,9 @@ void mapping_pending_invalidation()
     {
         map::pending_invalidation stale;
         stale.add(0x1000);
-        stale.epoch = map::flush_epoch();
         stale.invalidate();
         CHECK(stale.count == 0);
         CHECK(!stale.all);
-        CHECK(stale.epoch == map::never_flushed);
         stale.invalidate();
         CHECK(stale.count == 0);
     }
@@ -2389,7 +2345,7 @@ int os_memory_primitives_main()
     mapping_protect();
     mapping_split();
     mapping_flush();
-    mapping_flush_epoch();
+    mapping_barrier();
     mapping_bits();
     mapping_pending_invalidation();
     mapping_pte_ref();
