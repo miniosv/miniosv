@@ -109,6 +109,7 @@ void print(const char *s)
 // 2=word, 3=dword) - AWS Graviton's 16550 is dword (mmio32).
 unsigned char spcr_iface_type = 0xff;
 unsigned char spcr_access_size = 0;     // GAS AccessSize: 0=undef,1=8b,2=16b,3=32b,4=64b
+char acpi_oem[7] = "";                  // OEMID of the root table, e.g. "AMAZON"
 
 // Unaligned little-endian reads (ACPI table fields are not naturally aligned).
 uint32_t rd32(const void *p)
@@ -143,6 +144,7 @@ uint64_t find_spcr_uart(uint64_t rsdp)
     auto h = reinterpret_cast<const unsigned char *>(hdr);
     uint32_t len = rd32(h + 4);
     uint32_t n = (len > 36) ? (len - 36) / entsize : 0;
+    memcpy(acpi_oem, h + 10, 6);
     for (uint32_t i = 0; i < n; i++) {
         uint64_t tbl = (entsize == 8) ? rd64(h + 36 + i * 8)
                                       : (uint64_t)rd32(h + 36 + i * 4);
@@ -370,6 +372,34 @@ uint64_t load_kernel(uint64_t *kernel_phys_base)
     __builtin_unreachable();
 }
 
+bool oem_is_amazon()
+{
+    for (int i = 0; i < 6; i++)
+        if (acpi_oem[i] != "AMAZON"[i])
+            return false;
+    return true;
+}
+
+// True if addr is inside, or directly at the end of, a non-MMIO entry of
+// the UEFI memory map.
+bool addr_in_ram(const EFI_MEMORY_DESCRIPTOR *map, UINTN entries,
+                 UINTN desc_size, uint64_t addr)
+{
+    if (!addr)
+        return false;
+    for (UINTN i = 0; i < entries; i++) {
+        auto d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR *>(
+            reinterpret_cast<const unsigned char *>(map) + i * desc_size);
+        bool ram = d->Type != EfiMemoryMappedIO &&
+                   d->Type != EfiMemoryMappedIOPortSpace;
+        uint64_t start = d->PhysicalStart;
+        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
+        if (ram && addr >= start && addr <= end)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
@@ -381,6 +411,20 @@ extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
 
     uint64_t rsdp = find_rsdp();
     uint64_t uart_base = find_spcr_uart(rsdp);
+
+    // Log the SPCR fields: a wrong console pick is otherwise silent.
+    {
+        static const char hex[] = "0123456789abcdef";
+        char line[] = "UEFI stub: spcr type=0x.. access=0x.. base=0x................\n";
+        unsigned char vals[2] = {spcr_iface_type, spcr_access_size};
+        char *t = line + 23; char *a = line + 35; char *b = line + 45;
+        t[0] = hex[vals[0] >> 4]; t[1] = hex[vals[0] & 15];
+        a[0] = hex[vals[1] >> 4]; a[1] = hex[vals[1] & 15];
+        for (int i = 0; i < 16; ++i)
+            b[i] = hex[(uart_base >> (60 - 4 * i)) & 15];
+        print(line);
+        print("UEFI stub: acpi oem="); print(acpi_oem); print("\n");
+    }
 
     // Allocate the hand-off structures as EfiLoaderData so they survive
     // ExitBootServices. Size the memmap generously - the UEFI map is bounded
@@ -476,6 +520,17 @@ extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
             count++;
         }
         bi->memmap_count = count;
+
+        // Graviton3 firmware points the SPCR at the end of RAM instead of
+        // the UART. Fall back to the UART every Graviton has.
+        if (oem_is_amazon() &&
+            addr_in_ram(efi_map, entries, efi_desc_size, bi->uart_base)) {
+            print("UEFI stub: SPCR console address is RAM, not a device; "
+                  "using the Graviton 16550 at 0x90a0000 (mmio32)\n");
+            bi->uart_base = 0x90a0000ull;
+            bi->uart_type = 0;
+            bi->uart_access_width = 4;
+        }
 
         if (!EFI_ERROR(BS->ExitBootServices(image, map_key)))
             handoff(entry_phys, bi); // never returns
