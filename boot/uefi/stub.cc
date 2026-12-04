@@ -372,6 +372,34 @@ uint64_t load_kernel(uint64_t *kernel_phys_base)
     __builtin_unreachable();
 }
 
+bool oem_is_amazon()
+{
+    for (int i = 0; i < 6; i++)
+        if (acpi_oem[i] != "AMAZON"[i])
+            return false;
+    return true;
+}
+
+// True if addr is inside, or directly at the end of, a non-MMIO entry of
+// the UEFI memory map.
+bool addr_in_ram(const EFI_MEMORY_DESCRIPTOR *map, UINTN entries,
+                 UINTN desc_size, uint64_t addr)
+{
+    if (!addr)
+        return false;
+    for (UINTN i = 0; i < entries; i++) {
+        auto d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR *>(
+            reinterpret_cast<const unsigned char *>(map) + i * desc_size);
+        bool ram = d->Type != EfiMemoryMappedIO &&
+                   d->Type != EfiMemoryMappedIOPortSpace;
+        uint64_t start = d->PhysicalStart;
+        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
+        if (ram && addr >= start && addr <= end)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
@@ -384,9 +412,7 @@ extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
     uint64_t rsdp = find_rsdp();
     uint64_t uart_base = find_spcr_uart(rsdp);
 
-    // Diagnostic: what the firmware says about the console UART, printed
-    // through UEFI's own console. The kernel picks its serial driver from
-    // these, and a wrong pick is silent - the only trace is this line.
+    // Log the SPCR fields: a wrong console pick is otherwise silent.
     {
         static const char hex[] = "0123456789abcdef";
         char line[] = "UEFI stub: spcr type=0x.. access=0x.. base=0x................\n";
@@ -495,41 +521,15 @@ extern "C" EFIAPI EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st)
         }
         bi->memmap_count = count;
 
-        // A console UART is a device, not memory. Since 2026-10-14 the
-        // Graviton3 firmware in eu-north-1 describes the console as a 16550
-        // at 0x80000000 with byte access, which is exactly where its memory
-        // map ends - the first byte past RAM - while the machine still has
-        // the 16550 at 0x90a0000 with dword registers it always had.
-        // Trusting the table hangs the kernel in the serial driver's first
-        // poll before it can say anything. So on Amazon firmware an SPCR
-        // address that the map covers, or that sits at the map's end, is
-        // taken as the bug it is and replaced by the layout every Graviton
-        // has shipped with. Other firmware is trusted as before.
-        bool amazon = true;
-        for (int i = 0; i < 6; i++)
-            amazon = amazon && acpi_oem[i] == "AMAZON"[i];
-        if (amazon && bi->uart_base) {
-            // "Memory" here: inside an entry that is not MMIO, or exactly
-            // where such an entry ends - the first byte past a RAM block,
-            // which is what the broken table hands out.
-            bool memory = false;
-            for (UINTN i = 0; i < entries && !memory; i++) {
-                auto d = reinterpret_cast<EFI_MEMORY_DESCRIPTOR *>(
-                    reinterpret_cast<unsigned char *>(efi_map) + i * efi_desc_size);
-                uint64_t start = d->PhysicalStart;
-                uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
-                if (d->Type == EfiMemoryMappedIO ||
-                    d->Type == EfiMemoryMappedIOPortSpace)
-                    continue;
-                memory = (bi->uart_base >= start && bi->uart_base <= end);
-            }
-            if (memory) {
-                print("UEFI stub: SPCR console address is memory, not a "
-                      "device; using the Graviton 16550 at 0x90a0000 (mmio32)\n");
-                bi->uart_base = 0x90a0000ull;
-                bi->uart_type = 0;
-                bi->uart_access_width = 4;
-            }
+        // Graviton3 firmware points the SPCR at the end of RAM instead of
+        // the UART. Fall back to the UART every Graviton has.
+        if (oem_is_amazon() &&
+            addr_in_ram(efi_map, entries, efi_desc_size, bi->uart_base)) {
+            print("UEFI stub: SPCR console address is RAM, not a device; "
+                  "using the Graviton 16550 at 0x90a0000 (mmio32)\n");
+            bi->uart_base = 0x90a0000ull;
+            bi->uart_type = 0;
+            bi->uart_access_width = 4;
         }
 
         if (!EFI_ERROR(BS->ExitBootServices(image, map_key)))
